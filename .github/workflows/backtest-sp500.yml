@@ -1,0 +1,102 @@
+name: Backtest data download - S&P 500 history (one-off)
+
+# Run it from: Actions -> "Backtest data download - S&P 500 history (one-off)" -> Run workflow.
+# Downloads daily prices and earnings dates for every stock that was in the S&P 500
+# at any time since mid-2013 (including ones later removed), plus the membership history.
+# Saves to a separate branch "backtest-sp500". Your app, main branch and nightly scan are untouched.
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install packages
+        run: pip install -U yfinance pandas lxml
+
+      - name: Get S&P 500 membership history
+        run: git clone --depth 1 https://github.com/fja05680/sp500 /tmp/sp500h
+
+      - name: Download prices and earnings dates
+        run: |
+          python - <<'EOF'
+          import json, time, shutil, datetime as dt
+          from pathlib import Path
+          import pandas as pd, yfinance as yf
+
+          out = Path("btsp"); (out / "daily").mkdir(parents=True, exist_ok=True)
+          shutil.copy("/tmp/sp500h/S&P 500 Historical Components & Changes (Updated).csv", out / "sp500_components.csv")
+          shutil.copy("/tmp/sp500h/sp500_ticker_start_end.csv", out / "sp500_ticker_start_end.csv")
+          s = pd.read_csv(out / "sp500_ticker_start_end.csv")
+          s["end_date"] = pd.to_datetime(s.end_date)
+          tickers = sorted(set(s[(s.end_date.isna()) | (s.end_date >= "2013-06-01")].ticker) | {"SPY", "QQQ"})
+          print(len(tickers), "tickers")
+
+          def ysym(t): return t.replace(".", "-")
+          got, missing = [], []
+          for k in range(0, len(tickers), 50):
+              part = tickers[k:k + 50]
+              raw = None
+              for attempt in range(3):
+                  try:
+                      raw = yf.download([ysym(t) for t in part], start="2012-01-01", auto_adjust=True,
+                                        group_by="ticker", progress=False, threads=True)
+                      break
+                  except Exception as e:
+                      print("retry", e); time.sleep(20 * (attempt + 1))
+              for t in part:
+                  try:
+                      df = raw[ysym(t)][["Open", "High", "Low", "Close", "Volume"]].dropna()
+                  except Exception:
+                      df = None
+                  if df is None or len(df) < 30:
+                      missing.append(t); continue
+                  df.index = pd.to_datetime(df.index).tz_localize(None).date
+                  df.index.name = "date"
+                  df.round(4).to_csv(out / "daily" / f"{t.replace('.', '_')}.csv.gz")
+                  got.append(t)
+              print(f"daily {min(k + 50, len(tickers))}/{len(tickers)}  saved {len(got)}")
+              time.sleep(2)
+          (out / "missing.txt").write_text("\n".join(missing))
+          print("saved", len(got), "missing", len(missing))
+
+          earn = {}
+          for i, t in enumerate(got):
+              if t in ("SPY", "QQQ"): continue
+              try:
+                  ed = yf.Ticker(ysym(t)).get_earnings_dates(limit=60)
+                  if ed is not None and len(ed):
+                      earn[t] = sorted({str(pd.Timestamp(x).date()) for x in ed.index})
+              except Exception:
+                  pass
+              if i % 100 == 0:
+                  print("earnings", i, "/", len(got))
+          (out / "earnings.json").write_text(json.dumps(earn))
+          (out / "README.txt").write_text(f"Downloaded {dt.datetime.utcnow():%Y-%m-%d %H:%M} UTC from Yahoo Finance for personal backtesting. "
+                                          f"{len(got)} symbols saved, {len(missing)} not available (mostly delisted or renamed).\n")
+          print("earnings for", len(earn))
+          EOF
+
+      - name: Save to the backtest-sp500 branch
+        run: |
+          git config user.name "doubler-backtest"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mv btsp /tmp/btsp
+          git checkout --orphan backtest-sp500
+          git rm -rf --quiet --cached .
+          rm -rf ./*
+          mv /tmp/btsp ./btsp
+          git add btsp
+          git commit -m "S&P 500 backtest data $(date -u +%Y-%m-%d)"
+          git push -f origin backtest-sp500
