@@ -1,0 +1,109 @@
+name: Backtest data download (one-off)
+
+# Run it from: Actions -> "Backtest data download (one-off)" -> Run workflow.
+# Downloads price history for the backtests and saves it to a separate
+# branch called "backtest-data". Your app, main branch and nightly scan are untouched.
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install packages
+        run: pip install -U yfinance pandas lxml
+
+      - name: Download prices
+        run: |
+          python - <<'EOF'
+          import json, time, re, datetime as dt
+          from pathlib import Path
+          import pandas as pd, yfinance as yf
+
+          out = Path("btdata"); (out / "daily").mkdir(parents=True, exist_ok=True); (out / "intraday").mkdir(exist_ok=True)
+          wl = []
+          p = Path("scanner/watchlist.txt")
+          if p.exists():
+              for line in p.read_text().splitlines():
+                  wl += [x.strip().upper() for x in line.split("#", 1)[0].replace(",", " ").split() if x.strip()]
+          tickers = sorted(set(wl) | {"SPY", "QQQ", "IWM", "TQQQ", "SOXL"})
+          print(len(tickers), "tickers")
+
+          def ysym(t): return t.replace(".", "-")
+          got, missing = 0, []
+          for k in range(0, len(tickers), 40):
+              part = tickers[k:k + 40]
+              for attempt in range(3):
+                  try:
+                      raw = yf.download([ysym(t) for t in part], start="2012-01-01", auto_adjust=True,
+                                        group_by="ticker", progress=False, threads=True)
+                      break
+                  except Exception as e:
+                      print("retry", e); time.sleep(20 * (attempt + 1)); raw = None
+              for t in part:
+                  try:
+                      df = raw[ysym(t)][["Open", "High", "Low", "Close", "Volume"]].dropna()
+                  except Exception:
+                      df = None
+                  if df is None or not len(df):
+                      missing.append(t); continue
+                  df.index = pd.to_datetime(df.index).tz_localize(None).date
+                  df.index.name = "date"
+                  df.round(4).to_csv(out / "daily" / f"{t.replace('.', '_')}.csv.gz")
+                  got += 1
+              print(f"daily {min(k + 40, len(tickers))}/{len(tickers)}")
+              time.sleep(2)
+          print("daily saved:", got, "missing:", missing)
+
+          # earnings dates (past and upcoming), for the 7-day earnings rule
+          earn = {}
+          for t in tickers:
+              if t in ("SPY", "QQQ", "IWM", "TQQQ", "SOXL"): continue
+              try:
+                  ed = yf.Ticker(ysym(t)).get_earnings_dates(limit=60)
+                  if ed is not None and len(ed):
+                      earn[t] = sorted({str(pd.Timestamp(x).date()) for x in ed.index})
+              except Exception as e:
+                  pass
+          (out / "earnings.json").write_text(json.dumps(earn))
+          print("earnings for", len(earn), "stocks")
+
+          # NQ futures intraday: hourly (~2 years) and 5-minute (~60 days) are Yahoo's limits
+          for sym, interval, period in [("NQ=F", "60m", "730d"), ("NQ=F", "5m", "60d"), ("NQ=F", "15m", "60d"), ("NQ=F", "1d", "max")]:
+              try:
+                  df = yf.download(sym, interval=interval, period=period, auto_adjust=False, progress=False, prepost=True)
+                  if isinstance(df.columns, pd.MultiIndex): df.columns = df.columns.get_level_values(0)
+                  idx = pd.to_datetime(df.index)
+                  idx = idx.tz_convert("America/New_York") if idx.tz is not None else idx.tz_localize("UTC").tz_convert("America/New_York")
+                  df.index = idx.tz_localize(None); df.index.name = "time_ny"
+                  df[["Open", "High", "Low", "Close", "Volume"]].round(2).to_csv(out / "intraday" / f"NQ_{interval}.csv.gz")
+                  print("NQ", interval, len(df), "bars", df.index[0], "->", df.index[-1])
+              except Exception as e:
+                  print("NQ", interval, "failed:", e)
+
+          (out / "README.txt").write_text(f"Downloaded {dt.datetime.utcnow():%Y-%m-%d %H:%M} UTC from Yahoo Finance for personal backtesting.\n")
+          EOF
+
+      - name: Save to the backtest-data branch
+        run: |
+          git config user.name "doubler-backtest"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mv btdata /tmp/btdata
+          git checkout --orphan backtest-data
+          git rm -rf --quiet --cached .
+          rm -rf ./*
+          mv /tmp/btdata ./btdata
+          git add btdata
+          git commit -m "Backtest data $(date -u +%Y-%m-%d)"
+          git push -f origin backtest-data
